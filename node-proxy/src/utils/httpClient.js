@@ -32,7 +32,9 @@ export async function httpProxy(request, response, encryptTransform, decryptTran
   const ac = new AbortController()
   response.on('close', () => {
     logger.debug('@本地响应关闭...', reqId, url)
-    ac.abort()
+    if (!response.writableEnded) {
+      ac.abort()
+    }
   })
 
   // 加密上传：请求体经 transform 流后转 web stream；fetch 要求流式 body 必须声明 duplex
@@ -50,9 +52,11 @@ export async function httpProxy(request, response, encryptTransform, decryptTran
       signal: ac.signal,
     })
   } catch (err) {
-    // 原版 httpReq error 仅记日志（Promise 悬挂、客户端挂到超时）；这里快速结束响应
-    logger.error('@@httpProxy request error ', reqId, err, urlAddr, headers)
-    response.end()
+    if (err?.name !== 'AbortError') {
+      // 原版 httpReq error 仅记日志（Promise 悬挂、客户端挂到超时）；这里快速结束响应
+      logger.error('@@httpProxy request error ', reqId, err, urlAddr, headers)
+    }
+    if (!response.writableEnded) response.end()
     return
   }
 
@@ -99,15 +103,37 @@ export async function httpProxy(request, response, encryptTransform, decryptTran
 
   if (!httpResp.body) {
     // 204/304 等无 body 响应
-    response.end()
+    if (!response.writableEnded) response.end()
     return
   }
+  if (ac.signal.aborted || response.destroyed) {
+    httpResp.body.cancel().catch(() => {})
+    return
+  }
+
   const upstream = Readable.fromWeb(httpResp.body)
+  upstream.on('error', (err) => {
+    if (err?.name !== 'AbortError') {
+      logger.error('@上游流错误...', method, reqId, err, urlAddr)
+    }
+    if (decryptTransform && !decryptTransform.destroyed) decryptTransform.destroy()
+    if (!response.writableEnded) response.end()
+  })
   upstream.on('close', () => {
     logger.info('@远程响应关闭...', method, reqId, urlAddr)
-    // 这里好像会好一些，主动完成响应
-    if (decryptTransform) decryptTransform.destroy()
+    if (!upstream.readableEnded && decryptTransform && !decryptTransform.destroyed) {
+      decryptTransform.destroy()
+    }
   })
+  if (decryptTransform) {
+    decryptTransform.on('error', (err) => {
+      if (err?.name !== 'AbortError') {
+        logger.error('@解密流错误...', method, reqId, err, urlAddr)
+      }
+      if (!upstream.destroyed) upstream.destroy()
+      if (!response.writableEnded) response.end()
+    })
+  }
   // 是否需要解密（pipe 结束时自动 end 响应，等价原版手动 response.end()）
   decryptTransform ? upstream.pipe(decryptTransform).pipe(response) : upstream.pipe(response)
 }
